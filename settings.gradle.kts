@@ -12,5 +12,6 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "HDMIViewer"
+
+rootProject.name = "hdmi-viewer"
 include(":app")
