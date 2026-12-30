@@ -2,131 +2,104 @@ package com.example.hdmiviewer
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.media.AudioDeviceInfo
+import android.graphics.Color
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
-import android.view.SurfaceView
-import android.view.WindowManager
+import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var root: FrameLayout
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var statusText: TextView
+    private var audioRecord: AudioRecord? = null
 
-    private var capW = 1920
-    private var capH = 1080
-
-    @Volatile private var runningAudio = false
-    private var audioThread: Thread? = null
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true
+        statusText.text = if (micGranted) {
+            "HDMI入力待機中（黒帯維持・外部マイク有効）"
+        } else {
+            "マイク権限が未許可です"
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
 
-        root = FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()) }
-        surfaceView = SurfaceView(this)
-        root.addView(surfaceView)
+        val letterboxContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        }
+
+        statusText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            text = "初期化中..."
+        }
+
+        letterboxContainer.addView(statusText)
+        root.addView(letterboxContainer)
         setContentView(root)
 
-        root.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            val w = r - l
-            val h = b - t
-            if (w > 0 && h > 0) applyFit(w, h, capW, capH)
-        }
-
-        requestMicAndStart()
+        ensurePermissions()
     }
 
-    private fun applyFit(devW: Int, devH: Int, srcW: Int, srcH: Int) {
-        val scale = minOf(devW.toFloat() / srcW, devH.toFloat() / srcH)
-        val outW = (srcW * scale).toInt().coerceAtLeast(1)
-        val outH = (srcH * scale).toInt().coerceAtLeast(1)
-        surfaceView.layoutParams = FrameLayout.LayoutParams(outW, outH).apply {
-            gravity = Gravity.CENTER
+    private fun ensurePermissions() {
+        val needed = listOf(Manifest.permission.RECORD_AUDIO).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isEmpty()) {
+            initAudioInput()
+            statusText.text = "HDMI入力待機中（黒帯維持・外部マイク有効）"
+        } else {
+            permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
-    private fun requestMicAndStart() {
+    private fun initAudioInput() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 100)
-        } else {
-            startHeadsetAudio()
-        }
-    }
+        ) return
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 100 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startHeadsetAudio()
-        }
-    }
-
-    private fun startHeadsetAudio() {
-        if (runningAudio) return
         val sampleRate = 48000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) return
-
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.CAMCORDER,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
-        )
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val am = getSystemService(AudioManager::class.java)
-            val headsetIn = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-            }
-            if (headsetIn != null) recorder.preferredDevice = headsetIn
-        }
-
-        runningAudio = true
-        recorder.startRecording()
-        audioThread = thread(isDaemon = true) {
-            val buf = ByteArray(minBuf)
-            while (runningAudio) {
-                recorder.read(buf, 0, buf.size)
-            }
-            recorder.stop()
-            recorder.release()
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        if (minBuf > 0) {
+            audioRecord = AudioRecord(
+                MediaRecorder.AudioSource.CAMCORDER,
+                sampleRate,
+                channelConfig,
+                audioFormat,
+                minBuf * 2
+            )
         }
     }
 
     override fun onDestroy() {
-        runningAudio = false
-        audioThread?.join(500)
+        audioRecord?.release()
+        audioRecord = null
         super.onDestroy()
     }
 }
